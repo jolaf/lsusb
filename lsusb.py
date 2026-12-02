@@ -272,28 +272,24 @@ class Device:
     displayLabel: str
     mounts: str
     kind: DeviceKind
-    prefix: str
     isHub: bool
     icon: str
     childrenItems: Sequence[Item] | None
     children: Sequence[Device] | None
 
-    def __init__(self, item: Item, parent: Device | None = None, prefix: str = '', *, isBus: bool = False) -> None:
+    def __init__(self, item: Item, parent: Device | None = None, *, isBus: bool = False) -> None:
         parentLabel = parent.label if parent else ''
         parentVendorID = parent.vendorID if parent else None
         parentProductID = parent.productID if parent else None
 
         self.item = item
         self.isBus = isBus
-        self.prefix = prefix
 
         self.driver = self.findString('driver')
         self.name = self.findString('_name')
 
-        if self.isBus:
-            assert not prefix, prefix
-            if self.name in ('', 'USB Bus', 'USB 3.1 Bus'):  # pylint: disable=use-set-for-membership
-                self.name = BUS_DRIVER_NAMES.get(self.driver or '') or self.name or "USB Bus"
+        if self.isBus and self.name in ('', 'USB Bus', 'USB 3.1 Bus'):  # pylint: disable=use-set-for-membership
+            self.name = BUS_DRIVER_NAMES.get(self.driver or '') or self.name or "USB Bus"
 
         self.hardwareType = self.findString('hardware')
 
@@ -304,7 +300,7 @@ class Device:
             self.location = location
 
         self.level = 0  # Valid values are 1..7
-        self.portNumber = None  # 0+ for buses, typically 1..4 for hubs
+        self.portNumber = 0  # 0+ for buses, typically 1..4 for hubs
 
         if m := search(r'0x([0-9a-fA-F]+)', self.location or ''):
             value = int(m.group(1), 16)
@@ -315,11 +311,13 @@ class Device:
                 value >>= 4
             else:
                 self.portNumber = 0
+        else:
+            self.level = (parent.level + 1) if parent else 1
         assert self.level, self.level
-        assert self.isBus ^ self.level != 1, (self.isBus, self.level)
+        assert self.isBus == (self.level == 1), (self.isBus, self.level)
 
         self.vendorID = self.findID('vendor')
-        self.productID = self.findID('product')
+        self.productID = self.findID('product', exclude = 'version')
         self.version = self.findID('version')
 
         self.serialNumber = self.findString('serial')
@@ -353,12 +351,11 @@ class Device:
         self._rank: tuple[str | int | float | None, ...] = (self.portNumber,) if self.isBus else (
             hubRank := 0 if self.childrenItems is None else 2 if self.childrenItems else 1,
             -self._numericSpeed() if hubRank else 0,
-            -commonPrefixLength((self.name or '').lower(), parentLabel or ''),
-            self.portNumber,
+            -commonPrefixLength((self.name or '').lower(), (parentLabel or '').lower()),
+            self.portNumber or 999,
         )
 
-    def printLines(self, *, isLast: bool = False) -> None:
-        prefix = f'{self.prefix}{'' if self.level <= 2 else '    ' if isLast else '│   '}'
+    def printLines(self, prefix: str = '', *, isLast: bool = False) -> None:
         branch = '' if self.isBus else '└── ' if isLast else '├── '
         hardwareType = 'built-in ' if self.hardwareType == 'Built-in' and not self.isBus else ''
         portPrefixData = ' '.join(v for v in (f'{self.level}:{self.portNumber}', hardwareType) if v)
@@ -375,7 +372,7 @@ class Device:
         meta = f' {' '.join(metaData)}' if metaData else ''
         vendor = '' if self.isBus else f' | {self.vendor}'
 
-        idBlock = f' | {self.vendorID or ZEROES}:{self.productID or ZEROES}:{self.version}{f':{self.serialNumber}' if self.serialNumber else ''}' \
+        idBlock = f' | {self.vendorID or ZEROES}:{self.productID or ZEROES}:{self.version or ZEROES}{f':{self.serialNumber}' if self.serialNumber else ''}' \
                      if self.vendorID or self.productID or self.version or self.serialNumber \
                      else ''
 
@@ -385,20 +382,11 @@ class Device:
         if not self.childrenItems:
             return
 
-        children = tuple(sorted(Device(childItem, self, prefix) for childItem in self.childrenItems))  # ToDo: Merge USB 3/2 hubs, add empty ports
+        childPrefix = '' if self.isBus else f'{prefix}{'    ' if isLast else '│   '}'
+        children = tuple(sorted(Device(childItem, self) for childItem in self.childrenItems))  # ToDo: Merge USB 3/2 hubs, add empty ports
         numChildren = len(children)
         for (n, child) in enumerate(children, 1):
-            child.printLines(isLast = (n == numChildren))  # pylint: disable=superfluous-parens
-
-        # ToDo: Merge USB 3/2 hubs
-
-    # def __hash__(self) -> int:
-    #     return hash(self.printLine)
-    #
-    # def __eq__(self, other: object) -> bool:
-    #     if not isinstance(other, Device):
-    #         return NotImplemented
-    #     return self.location == other.location
+            child.printLines(childPrefix, isLast = (n == numChildren))  # pylint: disable=superfluous-parens
 
     def __lt__(self, other: object) -> bool:
         if not isinstance(other, Device):
@@ -437,22 +425,6 @@ class Device:
 
         return None
 
-    def findID(self, substring: str) -> str | None:
-        for (k, v) in self.item.items():
-            if isinstance(v, (list, tuple, Mapping)):
-                continue
-            if substring in k.lower():
-                return self.cleanHex(v) or None
-        return None
-
-    # def findVersion(self) -> str | None:
-    #     for (k, v) in self.item.items():
-    #         if isinstance(v, (list, tuple, Mapping)):
-    #             continue
-    #         if 'version' in k.lower():
-    #             return self.cleanHex(v) or None
-    #     return None
-
     def findString(self, substring: str, *, exclude: str = '', default: str | None = None) -> str | None:
         for (k, v) in self.item.items():
             if isinstance(v, (list, tuple, Mapping)):
@@ -462,24 +434,32 @@ class Device:
                 return str(v).strip()
         return default
 
+    def findID(self, substring: str, *, exclude: str = '', default: str | None = None) -> str | None:
+        for (k, v) in self.item.items():
+            if isinstance(v, (list, tuple, Mapping)):
+                continue
+            kl = k.lower()
+            if substring in kl and (not exclude or exclude not in kl):
+                return self.cleanHex(v) or None
+        return default
+
     def _numericSpeed(self) -> int | float:  # Returns speed in Kbit/s
-        if not (speedStr := self.findString('speed')):
-            return 0
+        if speedStr := self.findString('speed'):
+            speedStr = speedStr.lower()
 
-        speedStr = speedStr.lower()
+            if m := search(r'([\d.]+)\s*(gb/s|mb/s|kb/s)', speedStr):
+                return float(m.group(1)) * SPEED_UNITS[m.group(2)]
 
-        if m := search(r'([\d.]+)\s*(gb/s|mb/s|kb/s)', speedStr):
-            return float(m.group(1)) * SPEED_UNITS[m.group(2)]
-
-        for (symbol, speed) in SPEED_SYMBOLS.items():
-            if symbol in speedStr:
-                return speed
+            for (symbol, speed) in SPEED_SYMBOLS.items():
+                if symbol in speedStr:
+                    return speed
 
         if self.name:
-            if 'usb3' in self.name or 'usb 3' in self.name:
-                return SPEED_UNITS['super_speed']
-            if 'usb2' in self.name or 'usb 2' in self.name:
-                return SPEED_UNITS['high_speed']
+            lowerName = self.name.lower()
+            if 'usb3' in lowerName or 'usb 3' in lowerName:
+                return SPEED_SYMBOLS['super_speed']
+            if 'usb2' in lowerName or 'usb 2' in lowerName:
+                return SPEED_SYMBOLS['high_speed']
 
         return 0
 
@@ -489,7 +469,9 @@ class Device:
 
         mounts: list[str] = []
         for media in medias:
-            if not isinstance(media, Mapping) or not (volumes := media.get("volumes")):
+            if not isinstance(media, Mapping) or \
+               not isinstance(volumes := media.get("volumes"), (list, tuple)) or \
+               not volumes:
                 continue
             for volume in volumes:
                 if not isinstance(volume, Mapping) or not (mount := volume.get("mount_point")):
